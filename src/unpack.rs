@@ -5,7 +5,7 @@
 //! - ZIP: Uses std::fs + zip crate
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -142,6 +142,27 @@ fn banner_reads_password_from_stdin(banner: &str) -> bool {
     false
 }
 
+/// The environment an extractor needs to read passwords as UTF-8.
+///
+/// On Linux, unrar decodes them by its locale. Without one, as in a bare
+/// service, it aborts on a non-ASCII password from stdin and refuses a correct
+/// one from argv.
+pub fn extractor_locale() -> Option<(&'static str, &'static str)> {
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty());
+    (cfg!(target_os = "linux") && !is_utf8_locale(locale.as_deref()))
+        .then_some(("LC_ALL", "C.UTF-8"))
+}
+
+fn is_utf8_locale(locale: Option<&std::ffi::OsStr>) -> bool {
+    locale.is_some_and(|locale| {
+        let locale = locale.to_string_lossy().to_ascii_lowercase();
+        locale.contains("utf-8") || locale.contains("utf8")
+    })
+}
+
 /// Run an extractor, writing `stdin_password` (if any) as a single line to
 /// its stdin and then closing it. Closing matters: a wrong password makes the
 /// extractor fail or hit EOF on a re-prompt instead of waiting for input.
@@ -153,6 +174,7 @@ async fn run_extractor(
     let mut command = Command::new(bin);
     command
         .args(args)
+        .envs(extractor_locale())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let Some(password) = stdin_password else {
@@ -253,6 +275,10 @@ fn unrar_password_failure(exit_code: Option<i32>, output: &str, password: &Passw
         || output.contains("Incorrect password")
         || output.contains("password is incorrect")
         || output.contains("Encrypted file")
+        // RAR4 has no password check value, so a wrong password shows up as a
+        // checksum error: "Checksum error in the encrypted file <f>. Corrupt
+        // file or wrong password."
+        || output.contains("in the encrypted file")
         || unanswered_password_prompt(output, password)
 }
 
@@ -478,8 +504,8 @@ async fn extract_rar_with(
     };
     let output = run_extractor(bin, args, password_arg.stdin_password(password)).await?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = String::from_utf8_lossy_owned(output.stdout);
+    let stderr = String::from_utf8_lossy_owned(output.stderr);
     let combined = format!("{stdout}\n{stderr}");
     let success = output.status.success();
 
@@ -519,6 +545,73 @@ async fn extract_rar_with(
         output: stdout,
         error_output: stderr,
     })
+}
+
+/// Longest a [`rar_password_rejected`] check may run.
+const PASSWORD_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// Link `file` into an empty temporary directory.
+fn link_alone(file: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
+    let file = std::path::absolute(file)?;
+    let name = file
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("not a file"))?;
+    #[cfg(unix)]
+    let dir = tempfile::tempdir()?;
+    // A hard link has to stay on the file's own volume.
+    #[cfg(not(unix))]
+    let dir = tempfile::tempdir_in(file.parent().unwrap_or(&file))?;
+    let link = dir.path().join(name);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&file, &link)?;
+    #[cfg(not(unix))]
+    std::fs::hard_link(&file, &link)?;
+    Ok((dir, link))
+}
+
+/// Whether unrar refuses `password` for the volume `rar_file`, which may be
+/// one volume of an unfinished set. `Some(false)` whenever no volume could
+/// tell: no unrar that takes a password on stdin, a check that runs too long,
+/// or an archive (RAR4) whose password shows only in the complete data. `None`
+/// if only this volume cannot tell, because its file starts in an earlier one.
+pub async fn rar_password_rejected(rar_file: &Path, password: &str) -> Option<bool> {
+    let Some(unrar) = find_unrar() else {
+        return Some(false);
+    };
+    let password_arg = password_arg_for(&unrar, Some(password)).await;
+    let Some(stdin_password) = password_arg.stdin_password(Some(password)) else {
+        return Some(false);
+    };
+    // Alone in a directory: unrar would go on to the set's other volumes, which
+    // may be half written, and report on those instead.
+    let Ok((_alone, volume)) = link_alone(rar_file) else {
+        return Some(false);
+    };
+    let args = vec![
+        "t".to_string(),
+        "-y".to_string(),
+        "-p".to_string(),
+        "-idp".to_string(),
+        volume.display().to_string(),
+    ];
+    let check = run_extractor(&unrar, args, Some(stdin_password));
+    let Ok(Ok(output)) = tokio::time::timeout(PASSWORD_CHECK_TIMEOUT, check).await else {
+        return Some(false);
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Not `unrar_password_failure`: a missing next volume also looks like a
+    // checksum error in the encrypted file.
+    if output.status.code() == Some(11) || text.contains("Incorrect password") {
+        Some(true)
+    } else if text.contains("from a previous volume") {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 /// Strings in 7z stderr/stdout that indicate a missing or wrong password.
@@ -563,8 +656,8 @@ async fn extract_7z_with(
     )
     .await?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = String::from_utf8_lossy_owned(output.stdout);
+    let stderr = String::from_utf8_lossy_owned(output.stderr);
     let combined = format!("{stdout}\n{stderr}");
     let success = output.status.success();
 
@@ -602,6 +695,72 @@ async fn extract_7z_with(
 
 /// Extract ZIP archives.
 pub async fn extract_zip(zip_file: &Path, output_dir: &Path) -> anyhow::Result<UnpackResult> {
+    extract_zip_with_password(zip_file, output_dir, None).await
+}
+
+/// Extract a ZIP archive, through 7-Zip when its entries are encrypted.
+pub async fn extract_zip_with_password(
+    zip_file: &Path,
+    output_dir: &Path,
+    password: Option<&str>,
+) -> anyhow::Result<UnpackResult> {
+    let checked = zip_file.to_path_buf();
+    let root = output_dir.to_path_buf();
+    let encrypted =
+        tokio::task::spawn_blocking(move || check_encrypted_zip(&checked, &root)).await??;
+    if !encrypted {
+        return extract_plain_zip(zip_file, output_dir).await;
+    }
+    if password.is_none_or(str::is_empty) {
+        return Err(ArchivePasswordRequired.into());
+    }
+    let sevenz = find_7z().ok_or_else(|| {
+        anyhow::anyhow!("an encrypted ZIP needs 7-Zip, and 7z/7zz/7za is not on PATH")
+    })?;
+    extract_7z_with(&sevenz, zip_file, output_dir, password).await
+}
+
+/// Whether a ZIP has encrypted entries. If so, its entries are held to the
+/// rules of [`extract_plain_zip`] first, as 7-Zip will write them.
+fn check_encrypted_zip(zip_file: &Path, output_dir: &Path) -> anyhow::Result<bool> {
+    let mut file = std::fs::File::open(zip_file)?;
+    validate_zip_headers(&mut file)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    let mut encrypted = false;
+    let mut output_paths = HashSet::new();
+    let mut problem = None;
+    for i in 0..archive.len() {
+        let entry = archive.by_index_raw(i)?;
+        encrypted |= entry.encrypted();
+        let name = entry.name()?.into_owned();
+        if entry.is_symlink() {
+            problem = Some(anyhow::anyhow!(
+                "ZIP archive contains unsupported symbolic link `{name}`"
+            ));
+            continue;
+        }
+        match safe_archive_output_path(output_dir, &name, "ZIP") {
+            Ok(path) if !output_paths.insert(path.clone()) => {
+                problem = Some(anyhow::anyhow!(
+                    "ZIP archive contains duplicate output path `{name}`"
+                ));
+            }
+            Ok(path) => {
+                if let Err(error) = reject_symlinked_path(output_dir, &path) {
+                    problem = Some(error);
+                }
+            }
+            Err(error) => problem = Some(error),
+        }
+    }
+    match problem {
+        // Plain archives report their own errors as they are extracted.
+        Some(error) if encrypted => Err(error),
+        _ => Ok(encrypted),
+    }
+}
+
+async fn extract_plain_zip(zip_file: &Path, output_dir: &Path) -> anyhow::Result<UnpackResult> {
     info!(file = %zip_file.display(), dest = %output_dir.display(), "Extracting ZIP");
 
     // Use tokio spawn_blocking since zip extraction is CPU-bound
@@ -609,7 +768,8 @@ pub async fn extract_zip(zip_file: &Path, output_dir: &Path) -> anyhow::Result<U
     let out_path = output_dir.to_path_buf();
 
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<UnpackResult> {
-        let file = std::fs::File::open(&zip_path)?;
+        let mut file = std::fs::File::open(&zip_path)?;
+        validate_zip_headers(&mut file)?;
         let mut archive = zip::ZipArchive::new(file)?;
         let mut extracted = Vec::new();
         let mut output_paths = HashSet::new();
@@ -619,18 +779,13 @@ pub async fn extract_zip(zip_file: &Path, output_dir: &Path) -> anyhow::Result<U
             // Never materialize links from an untrusted archive. Treating a
             // link payload as a regular file also makes the policy explicit
             // on platforms where link metadata is partially supported.
+            let entry_name = entry.name()?.into_owned();
             if entry.is_symlink() {
-                anyhow::bail!(
-                    "ZIP archive contains unsupported symbolic link `{}`",
-                    entry.name()
-                );
+                anyhow::bail!("ZIP archive contains unsupported symbolic link `{entry_name}`");
             }
-            let outpath = safe_archive_output_path(&out_path, entry.name(), "ZIP")?;
+            let outpath = safe_archive_output_path(&out_path, &entry_name, "ZIP")?;
             if !output_paths.insert(outpath.clone()) {
-                anyhow::bail!(
-                    "ZIP archive contains duplicate output path `{}`",
-                    entry.name()
-                );
+                anyhow::bail!("ZIP archive contains duplicate output path `{entry_name}`");
             }
 
             if entry.is_dir() {
@@ -657,6 +812,119 @@ pub async fn extract_zip(zip_file: &Path, output_dir: &Path) -> anyhow::Result<U
     .await??;
 
     Ok(result)
+}
+
+/// Ensure each local-file header agrees with its central-directory header.
+///
+/// The central directory is authoritative for entry ordering and offsets. Read
+/// only the fixed-size headers and names rather than scanning compressed data:
+/// signatures in an entry's payload are not archive headers.
+fn validate_zip_headers(file: &mut std::fs::File) -> anyhow::Result<()> {
+    let file_len = file.metadata()?.len();
+    let tail_len = file_len.min(65_557) as usize;
+    file.seek(SeekFrom::End(-(tail_len as i64)))?;
+    let mut tail = vec![0; tail_len];
+    file.read_exact(&mut tail)?;
+    let eocd = tail
+        .windows(4)
+        .rposition(|window| window == 0x0605_4b50u32.to_le_bytes())
+        .ok_or_else(|| anyhow::anyhow!("ZIP end-of-central-directory record missing"))?;
+    if eocd + 22 > tail.len() {
+        anyhow::bail!("ZIP end-of-central-directory record truncated");
+    }
+    let read_u16 =
+        |offset: usize| u16::from_le_bytes([tail[eocd + offset], tail[eocd + offset + 1]]);
+    let read_u32 = |offset: usize| {
+        u32::from_le_bytes([
+            tail[eocd + offset],
+            tail[eocd + offset + 1],
+            tail[eocd + offset + 2],
+            tail[eocd + offset + 3],
+        ])
+    };
+    let entries = read_u16(10) as u64;
+    let central_size = read_u32(12) as u64;
+    let central_offset = read_u32(16) as u64;
+    // ZIP64 archives carry their authoritative directory metadata in the
+    // ZIP64 EOCD record. The zip crate validates that structure while opening
+    // the archive; avoid applying the 32-bit header checks to sentinel values.
+    if entries == u16::MAX as u64
+        || central_size == u32::MAX as u64
+        || central_offset == u32::MAX as u64
+    {
+        return Ok(());
+    }
+    if central_offset
+        .checked_add(central_size)
+        .is_none_or(|end| end > file_len)
+    {
+        anyhow::bail!("ZIP central directory is outside the archive");
+    }
+
+    let mut central_pos = central_offset;
+    for _ in 0..entries {
+        file.seek(SeekFrom::Start(central_pos))?;
+        let mut central = [0; 46];
+        file.read_exact(&mut central)?;
+        if central[..4] != 0x0201_4b50u32.to_le_bytes() {
+            anyhow::bail!("ZIP central header is malformed");
+        }
+        let u16_at = |offset: usize| u16::from_le_bytes([central[offset], central[offset + 1]]);
+        let u32_at = |offset: usize| {
+            u32::from_le_bytes([
+                central[offset],
+                central[offset + 1],
+                central[offset + 2],
+                central[offset + 3],
+            ])
+        };
+        let flags = u16_at(8);
+        let method = u16_at(10);
+        let crc = u32_at(16);
+        let compressed_size = u32_at(20);
+        let uncompressed_size = u32_at(24);
+        let name_len = u16_at(28) as usize;
+        let extra_len = u16_at(30) as usize;
+        let comment_len = u16_at(32) as usize;
+        let local_offset = u32_at(42) as u64;
+        let mut name = vec![0; name_len];
+        file.read_exact(&mut name)?;
+        file.seek(SeekFrom::Current((extra_len + comment_len) as i64))?;
+
+        file.seek(SeekFrom::Start(local_offset))?;
+        let mut local = [0; 30];
+        file.read_exact(&mut local)?;
+        if local[..4] != 0x0403_4b50u32.to_le_bytes() {
+            anyhow::bail!("ZIP local and central headers disagree");
+        }
+        let local_flags = u16::from_le_bytes([local[6], local[7]]);
+        let local_method = u16::from_le_bytes([local[8], local[9]]);
+        let local_crc = u32::from_le_bytes([local[14], local[15], local[16], local[17]]);
+        let local_compressed_size =
+            u32::from_le_bytes([local[18], local[19], local[20], local[21]]);
+        let local_uncompressed_size =
+            u32::from_le_bytes([local[22], local[23], local[24], local[25]]);
+        let local_name_len = u16::from_le_bytes([local[26], local[27]]) as usize;
+        let local_extra_len = u16::from_le_bytes([local[28], local[29]]) as usize;
+        let mut local_name = vec![0; local_name_len];
+        file.read_exact(&mut local_name)?;
+        let descriptor = flags & 0x0008 != 0;
+        if local_name != name
+            || local_method != method
+            || local_flags != flags
+            || (!descriptor
+                && (local_crc != crc
+                    || local_compressed_size != compressed_size
+                    || local_uncompressed_size != uncompressed_size))
+        {
+            anyhow::bail!("ZIP local and central headers disagree");
+        }
+        let _ = local_extra_len;
+        central_pos = central_pos
+            .checked_add(46 + name_len as u64 + extra_len as u64 + comment_len as u64)
+            .ok_or_else(|| anyhow::anyhow!("ZIP central directory offset overflow"))?;
+    }
+    Ok(())
 }
 
 /// Extract a TAR archive without materializing links or paths outside the job.
@@ -762,6 +1030,14 @@ mod tests {
     use std::fs;
     use std::io::Write;
 
+    #[test]
+    fn lossy_owned_matches_borrowed_lossy_for_invalid_utf8() {
+        let bytes = vec![b'o', b'k', 0xFF, 0xFE, b'!'];
+        let expected = String::from_utf8_lossy(&bytes).into_owned();
+        assert_eq!(expected, "ok\u{FFFD}\u{FFFD}!");
+        assert_eq!(String::from_utf8_lossy_owned(bytes), expected);
+    }
+
     /// On Debian with p7zip-full and 7zip both installed, `7z` is p7zip
     /// (password from the terminal, so it has to go in argv) and `7zz` is
     /// modern 7-Zip (password on stdin): prefer `7zz`.
@@ -797,6 +1073,252 @@ mod tests {
         assert_eq!(result.files_extracted.len(), 1);
         let content = std::fs::read_to_string(out_dir.join("hello.txt")).unwrap();
         assert_eq!(content, "Hello, world!");
+    }
+
+    #[tokio::test]
+    async fn test_extract_zip_accepts_data_descriptor_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("descriptor.zip");
+        let out_dir = dir.path().join("out");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("payload.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"payload").unwrap();
+            writer.finish().unwrap();
+        }
+        let mut bytes = std::fs::read(&zip_path).unwrap();
+        let local_header = bytes
+            .windows(4)
+            .position(|window| window == [0x50, 0x4b, 0x03, 0x04])
+            .unwrap();
+        bytes[local_header + 6..local_header + 8].copy_from_slice(&0x0008u16.to_le_bytes());
+        bytes[local_header + 14..local_header + 26].fill(0);
+        let central_header = bytes
+            .windows(4)
+            .position(|window| window == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        bytes[central_header + 8..central_header + 10].copy_from_slice(&0x0008u16.to_le_bytes());
+        std::fs::write(&zip_path, bytes).unwrap();
+
+        let result = extract_zip(&zip_path, &out_dir).await.unwrap();
+        assert!(result.success);
+        assert_eq!(
+            std::fs::read(out_dir.join("payload.txt")).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_extract_zip_ignores_signatures_in_stored_nested_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("nested.zip");
+        let out_dir = dir.path().join("out");
+        let mut nested = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut nested);
+            writer
+                .start_file("inner.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"inner").unwrap();
+            writer.finish().unwrap();
+        }
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file(
+                    "nested.zip",
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored),
+                )
+                .unwrap();
+            writer.write_all(nested.get_ref()).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let result = extract_zip(&zip_path, &out_dir).await.unwrap();
+        assert!(result.success);
+        assert_eq!(
+            std::fs::read(out_dir.join("nested.zip")).unwrap(),
+            nested.into_inner()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_extract_zip_rejects_mismatched_local_and_central_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("mismatched-headers.zip");
+        let out_dir = dir.path().join("out");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("payload.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"payload").unwrap();
+            writer.finish().unwrap();
+        }
+
+        // Keep the central-directory header truthful but make the local file
+        // header's CRC disagree. This crafted dual-header archive must not be
+        // extracted ambiguously.
+        let mut bytes = std::fs::read(&zip_path).unwrap();
+        let local_header = bytes
+            .windows(4)
+            .position(|window| window == [0x50, 0x4b, 0x03, 0x04])
+            .unwrap();
+        bytes[local_header + 14..local_header + 18].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&zip_path, bytes).unwrap();
+
+        let error = extract_zip(&zip_path, &out_dir)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("header") || error.contains("size"),
+            "{error}"
+        );
+        assert!(!out_dir.join("payload.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn test_extract_zip_validates_every_central_directory_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("multi-entry.zip");
+        let out_dir = dir.path().join("out");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            for (name, contents) in [
+                ("first.txt", b"first".as_slice()),
+                ("second.txt", b"second".as_slice()),
+            ] {
+                writer
+                    .start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(contents).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut bytes = std::fs::read(&zip_path).unwrap();
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .unwrap();
+        let central_offset =
+            u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+        let first_name_len = u16::from_le_bytes(
+            bytes[central_offset + 28..central_offset + 30]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let first_extra_len = u16::from_le_bytes(
+            bytes[central_offset + 30..central_offset + 32]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let first_comment_len = u16::from_le_bytes(
+            bytes[central_offset + 32..central_offset + 34]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let second_central =
+            central_offset + 46 + first_name_len + first_extra_len + first_comment_len;
+        let second_local = u32::from_le_bytes(
+            bytes[second_central + 42..second_central + 46]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        bytes[second_local + 14..second_local + 18].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&zip_path, bytes).unwrap();
+
+        let error = extract_zip(&zip_path, &out_dir)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("header"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_extract_zip_accepts_multiple_valid_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("multi-entry-valid.zip");
+        let out_dir = dir.path().join("out");
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, contents) in [
+            ("first.txt", b"first".as_slice()),
+            ("second.txt", b"second".as_slice()),
+        ] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(contents).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let result = extract_zip(&zip_path, &out_dir).await.unwrap();
+        assert!(result.success);
+        assert_eq!(std::fs::read(out_dir.join("first.txt")).unwrap(), b"first");
+        assert_eq!(
+            std::fs::read(out_dir.join("second.txt")).unwrap(),
+            b"second"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_extract_zip_accepts_zip64_end_of_central_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("zip64.zip");
+        let _out_dir = dir.path().join("out");
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default().large_file(true);
+        writer.start_file("zip64.txt", options).unwrap();
+        writer.write_all(b"zip64").unwrap();
+        writer.finish().unwrap();
+
+        // Force ZIP64 metadata while keeping the archive small.
+        let mut bytes = std::fs::read(&zip_path).unwrap();
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .unwrap();
+        let entries = u16::from_le_bytes(bytes[eocd + 10..eocd + 12].try_into().unwrap()) as u64;
+        let central_size =
+            u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap()) as u64;
+        let central_offset =
+            u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as u64;
+        let mut zip64 = Vec::new();
+        zip64.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+        zip64.extend_from_slice(&44u64.to_le_bytes());
+        zip64.extend_from_slice(&45u16.to_le_bytes());
+        zip64.extend_from_slice(&45u16.to_le_bytes());
+        zip64.extend_from_slice(&0u32.to_le_bytes());
+        zip64.extend_from_slice(&0u32.to_le_bytes());
+        zip64.extend_from_slice(&entries.to_le_bytes());
+        zip64.extend_from_slice(&entries.to_le_bytes());
+        zip64.extend_from_slice(&central_size.to_le_bytes());
+        zip64.extend_from_slice(&central_offset.to_le_bytes());
+        zip64.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+        zip64.extend_from_slice(&(eocd as u64).to_le_bytes());
+        zip64.extend_from_slice(&0u32.to_le_bytes());
+        let mut classic = bytes[eocd..].to_vec();
+        classic[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+        classic[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+        classic[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        classic[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes.truncate(eocd);
+        bytes.extend_from_slice(&zip64);
+        bytes.extend_from_slice(&classic);
+        std::fs::write(&zip_path, bytes).unwrap();
+
+        let mut file = std::fs::File::open(&zip_path).unwrap();
+        validate_zip_headers(&mut file).unwrap();
     }
 
     #[tokio::test]
@@ -1053,17 +1575,43 @@ mod tests {
     /// stored owner-only modes on what it extracts.
     #[cfg(unix)]
     fn owner_only_fake_unrar(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-unrar");
-        fs::write(
+        write_script(
             &path,
             "#!/bin/sh\nfor a; do out=$a; done\nmkdir -p \"$out/Season 1\"\n\
              printf x > \"$out/Season 1/episode.mkv\"\nprintf y > \"$out/movie.mkv\"\n\
              chmod 700 \"$out/Season 1/episode.mkv\" \"$out/movie.mkv\" \"$out/Season 1\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         path
+    }
+
+    /// Writes an executable script from a child `sh`, so the open write
+    /// handle never lives in this process. Otherwise another test thread can
+    /// fork while it is open, the child inherits it, and running the script
+    /// fails with "Text file busy" (ETXTBSY).
+    #[cfg(unix)]
+    fn write_script(path: &Path, contents: &str) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 755 \"$1\"")
+            .arg("sh")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(contents.as_bytes())
+            .unwrap();
+        assert!(
+            child.wait().unwrap().success(),
+            "writing {}",
+            path.display()
+        );
     }
 
     #[cfg(unix)]
@@ -1160,18 +1708,15 @@ mod tests {
     /// `yes` when any argument contains the test password.
     #[cfg(unix)]
     fn fake_extractor(dir: &Path, name: &str, banner: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        fs::write(
+        write_script(
             &path,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ $# -eq 0 ]; then printf '%s\\n' '{banner}'; exit 0; fi\n\
                  secret_in_argv=no\nfor a; do case \"$a\" in *s3cr3t*) secret_in_argv=yes;; esac; out=$a; done\n\
                  {body}\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         path
     }
 
@@ -1259,6 +1804,50 @@ mod tests {
             error.downcast_ref::<ArchivePasswordRequired>().is_some(),
             "{error:#}"
         );
+    }
+
+    /// RAR4 stores no password check value: unrar reports a wrong password as
+    /// a checksum error in the encrypted file, with exit code 3.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rar4_wrong_password_is_typed() {
+        let tools = tempfile::tempdir().unwrap();
+        let body = "IFS= read -r pw\n\
+                    echo 'Checksum error in the encrypted file movie.mkv. Corrupt file or wrong password.' >&2; exit 3";
+        let unrar = fake_extractor(tools.path(), "unrar", "UNRAR 7.20 freeware", body);
+        let error = run_rar(&unrar, false, Some("wrong")).await.unwrap_err();
+        assert!(
+            error.downcast_ref::<ArchivePasswordRequired>().is_some(),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn only_utf8_locales_are_left_alone() {
+        for (locale, utf8) in [
+            (Some("en_US.UTF-8"), true),
+            (Some("C.utf8"), true),
+            (Some("C"), false),
+            (Some("de_DE.ISO-8859-1"), false),
+            (None, false),
+        ] {
+            assert_eq!(is_utf8_locale(locale.map(std::ffi::OsStr::new)), utf8);
+        }
+    }
+
+    /// unrar must not find the set's other, perhaps half-written, volumes.
+    #[test]
+    fn a_checked_volume_has_no_neighbours() {
+        let work = tempfile::tempdir().unwrap();
+        for name in ["a.part1.rar", "a.part2.rar"] {
+            fs::write(work.path().join(name), name).unwrap();
+        }
+        let (dir, link) = link_alone(&work.path().join("a.part1.rar")).unwrap();
+        assert_eq!(link.file_name().unwrap(), "a.part1.rar");
+        assert_eq!(fs::read(&link).unwrap(), b"a.part1.rar");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(dir);
+        assert!(work.path().join("a.part1.rar").exists());
     }
 
     /// The prompt we answer ourselves is not evidence of a password problem:
@@ -1356,6 +1945,87 @@ mod tests {
         );
     }
 
+    /// An encrypted ZIP asks for a password before anything is written.
+    #[tokio::test]
+    async fn encrypted_zip_without_a_password_is_typed() {
+        let work = tempfile::tempdir().unwrap();
+        // One stored entry with the encryption flag set.
+        let name = b"a.txt";
+        let payload = [0u8; 12];
+        let mut zip = Vec::new();
+        let common = |out: &mut Vec<u8>| {
+            for value in [20u16, 1, 0, 0, 0x21] {
+                out.extend(value.to_le_bytes());
+            }
+            for value in [0u32, 12, 0] {
+                out.extend(value.to_le_bytes());
+            }
+            out.extend((name.len() as u16).to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+        };
+        zip.extend(0x0403_4b50u32.to_le_bytes());
+        common(&mut zip);
+        zip.extend(name);
+        zip.extend(payload);
+        let central = zip.len() as u32;
+        zip.extend(0x0201_4b50u32.to_le_bytes());
+        zip.extend(20u16.to_le_bytes());
+        common(&mut zip);
+        zip.extend([0; 14]);
+        zip.extend(name);
+        let size = zip.len() as u32 - central;
+        zip.extend(0x0605_4b50u32.to_le_bytes());
+        for value in [0u16, 0, 1, 1] {
+            zip.extend(value.to_le_bytes());
+        }
+        zip.extend(size.to_le_bytes());
+        zip.extend(central.to_le_bytes());
+        zip.extend(0u16.to_le_bytes());
+        let path = work.path().join("locked.zip");
+        fs::write(&path, zip).unwrap();
+
+        let out = work.path().join("out");
+        let error = extract_zip(&path, &out).await.unwrap_err();
+        assert!(
+            error.downcast_ref::<ArchivePasswordRequired>().is_some(),
+            "{error:#}"
+        );
+        assert!(!out.exists());
+    }
+
+    /// End to end against a real 7z, when one is installed: an encrypted
+    /// ZIP extracts with the right password and is typed for a wrong one.
+    #[tokio::test]
+    async fn real_7z_encrypted_zip_round_trip() {
+        let Some(sevenz) = find_7z() else {
+            eprintln!("skipping: no 7z/7zz/7za on PATH");
+            return;
+        };
+        let work = tempfile::tempdir().unwrap();
+        fs::write(work.path().join("movie.mkv"), b"payload").unwrap();
+        let archive = work.path().join("release.zip");
+        let created = std::process::Command::new(&sevenz)
+            .current_dir(work.path())
+            .args(["a", "-tzip", "-pp4ss word", "release.zip", "movie.mkv"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+        let ok = work.path().join("ok");
+        let result = extract_zip_with_password(&archive, &ok, Some("p4ss word"))
+            .await
+            .unwrap();
+        assert!(result.success, "{}", result.error_output);
+        assert_eq!(fs::read(ok.join("movie.mkv")).unwrap(), b"payload");
+        let error = extract_zip_with_password(&archive, &work.path().join("bad"), Some("nope"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.downcast_ref::<ArchivePasswordRequired>().is_some(),
+            "{error:#}"
+        );
+    }
+
     /// End to end against a real 7z, when one is installed: an encrypted
     /// archive (with encrypted headers) extracts with the right password and
     /// reports a typed error for a wrong or missing one, without hanging.
@@ -1382,7 +2052,7 @@ mod tests {
             let out = work.path().join(out);
             async move {
                 tokio::time::timeout(
-                    std::time::Duration::from_secs(60),
+                    std::time::Duration::from_mins(1),
                     extract_7z_with(&sevenz, &archive, &out, password),
                 )
                 .await
