@@ -11,15 +11,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use nzb_core::models::{JobFailureCode, StageResult, StageStatus};
+use nzb_core::models::{JobFailureCode, SliceMapSummary, StageResult, StageStatus};
 use tracing::{debug, error, info, warn};
 
 use crate::detect::{
     ArchiveType, find_archives, find_cleanup_files, find_par2_files, is_par2_volume,
 };
+use crate::fold_repair::repair_from_fold;
+use crate::inflight::{VerifySource, map_fits, verify_set};
 use crate::par2::par2_repair;
 use crate::resources::PostProcResourcePool;
-use crate::unpack::{ArchivePasswordRequired, extract_7z, extract_rar, extract_tar, extract_zip};
+use crate::unpack::{
+    ArchivePasswordRequired, UnpackResult, extract_7z, extract_rar, extract_tar,
+    extract_zip_with_password,
+};
+use nzb_decode::SharedFold;
 
 fn increment_counter(name: &'static str) {
     opentelemetry::global::meter_provider()
@@ -29,14 +35,34 @@ fn increment_counter(name: &'static str) {
         .add(1, &[]);
 }
 
+/// One observation of `rustnzb.stage.duration` for `stage`, in seconds. The
+/// histogram is built once; the global meter is a noop until `main` installs a
+/// provider, so this is safe to call from tests.
+fn record_stage(stage: &'static str, seconds: f64) {
+    use opentelemetry::KeyValue;
+    use opentelemetry::metrics::Histogram;
+    static H: std::sync::OnceLock<Histogram<f64>> = std::sync::OnceLock::new();
+    H.get_or_init(|| {
+        opentelemetry::global::meter("rustnzb")
+            .f64_histogram("rustnzb.stage.duration")
+            .with_unit("s")
+            .with_description("Wall or cumulative time per download stage")
+            .build()
+    })
+    .record(seconds, &[KeyValue::new("stage", stage)]);
+}
+
 /// Outcome of the combined verify+repair spawn_blocking task.
 /// Keeps VerifyResult (which is !Send) on the blocking thread, then returns
 /// only Send-safe data back to the async context.
 enum VerifyRepairOutcome {
     AllCorrect {
         intact_count: usize,
+        verify: VerifyNote,
     },
     Damaged {
+        verify: VerifyNote,
+        repair: RepairNote,
         intact: usize,
         damaged: usize,
         missing: usize,
@@ -72,13 +98,99 @@ fn parse_par2_sets(paths: &[PathBuf]) -> (Vec<rust_par2::Par2FileSet>, Vec<Strin
     (sets, errors)
 }
 
+/// How one recovery set was verified, for its stage result (WI-147).
+#[derive(Debug, Clone, Copy)]
+struct VerifyNote {
+    source: VerifySource,
+    bytes_skipped: u64,
+    seconds: f64,
+}
+
+impl VerifyNote {
+    /// Suffix for the Verify stage message, parsed by benchnzb:
+    /// `[verify: in-flight, 5368709120 bytes not re-read]`.
+    fn tag(&self) -> String {
+        format!(
+            " [verify: {}, {} bytes not re-read, {:.3}s]",
+            self.source.as_str(),
+            self.bytes_skipped,
+            self.seconds
+        )
+    }
+}
+
+/// How one recovery set was repaired, for its stage result (WI-148).
+#[derive(Debug, Clone)]
+struct RepairNote {
+    /// `fold` when solved from the in-flight fold, `disk` otherwise.
+    path: &'static str,
+    /// Why the fold was not used, when it was offered and refused.
+    fallback: Option<String>,
+    /// Intact slices read from disk by the repair itself.
+    slices_read: usize,
+    seconds: f64,
+}
+
+impl RepairNote {
+    /// Suffix for the Repair stage message, parsed by benchnzb:
+    /// `[repair: fold, 3 slices read, 0.012s]`.
+    fn tag(&self) -> String {
+        let fallback = self
+            .fallback
+            .as_ref()
+            .map(|r| format!(", fold refused: {r}"))
+            .unwrap_or_default();
+        format!(
+            " [repair: {}, {} slices read, {:.3}s{fallback}]",
+            self.path, self.slices_read, self.seconds
+        )
+    }
+}
+
+/// Pick the in-flight slice map for each set. The map carries no recovery set
+/// id, so it is matched by slice count, and only when exactly one set fits.
+fn maps_for_sets<'a>(
+    file_sets: &[rust_par2::Par2FileSet],
+    config: &'a PostProcConfig,
+) -> Vec<Option<&'a SliceMapSummary>> {
+    let map = config
+        .slice_map
+        .as_ref()
+        .filter(|_| config.trust_inflight_verify);
+    let fits: Vec<bool> = file_sets
+        .iter()
+        .map(|set| map.is_some_and(|m| map_fits(set, m)))
+        .collect();
+    let unique = fits.iter().filter(|f| **f).count() == 1;
+    fits.into_iter()
+        .map(|fit| if fit && unique { map } else { None })
+        .collect()
+}
+
 /// Verify one recovery set and, if it is damaged, attempt a native repair using
 /// the pre-computed verify result (no redundant second verification pass).
-fn verify_repair_set(file_set: &rust_par2::Par2FileSet, dir: &Path) -> VerifyRepairOutcome {
-    let verify_result = rust_par2::verify(file_set, dir);
+///
+/// With a slice map, files the map decides are not read (WI-147). The repair
+/// then skips its own re-verification pass too: the map came from per-slice
+/// MD5s, and a disk-verified set keeps the post-repair check.
+fn verify_repair_set(
+    file_set: &rust_par2::Par2FileSet,
+    dir: &Path,
+    map: Option<&SliceMapSummary>,
+    fold: Option<&SharedFold>,
+) -> VerifyRepairOutcome {
+    let started = Instant::now();
+    let set_verify = verify_set(file_set, dir, map);
+    let verify = VerifyNote {
+        source: set_verify.source,
+        bytes_skipped: set_verify.bytes_skipped,
+        seconds: started.elapsed().as_secs_f64(),
+    };
+    let verify_result = set_verify.result;
     if verify_result.all_correct() {
         return VerifyRepairOutcome::AllCorrect {
             intact_count: verify_result.intact.len(),
+            verify,
         };
     }
 
@@ -94,8 +206,73 @@ fn verify_repair_set(file_set: &rust_par2::Par2FileSet, dir: &Path) -> VerifyRep
         blocks_needed,
         "Native PAR2 verify: damage detected, attempting native repair"
     );
-    let repair_result = rust_par2::repair_from_verify(file_set, dir, &verify_result);
+    let started = Instant::now();
+    let mut fallback = None;
+    if let Some(fold) = fold
+        && blocks_needed <= blocks_available
+    {
+        match repair_from_fold(file_set, dir, &verify_result, fold) {
+            Ok(done) => {
+                // A disk-verified set keeps the post-repair check.
+                let checked = verify.source != VerifySource::Disk || {
+                    let after = rust_par2::verify(file_set, dir);
+                    after.all_correct()
+                };
+                if checked {
+                    return VerifyRepairOutcome::Damaged {
+                        verify,
+                        repair: RepairNote {
+                            path: "fold",
+                            fallback: None,
+                            slices_read: done.slices_read_at_solve,
+                            seconds: started.elapsed().as_secs_f64(),
+                        },
+                        intact,
+                        damaged,
+                        missing,
+                        blocks_needed,
+                        blocks_available,
+                        repair_result: Ok(rust_par2::RepairResult {
+                            success: true,
+                            blocks_repaired: done.blocks_repaired,
+                            files_repaired: done.files_repaired,
+                            message: format!(
+                                "All files repaired from the in-flight fold ({} blocks)",
+                                done.blocks_repaired
+                            ),
+                        }),
+                    };
+                }
+                warn!("Fold repair did not verify; repairing from disk");
+                fallback = Some("post-repair verify failed".to_string());
+            }
+            Err(e) => {
+                info!("In-flight repair fold not usable, repairing from disk: {e}");
+                fallback = Some(e.to_string());
+            }
+        }
+    }
+    let started = Instant::now();
+    let repair_result = if verify.source == VerifySource::Disk {
+        rust_par2::repair_from_verify(file_set, dir, &verify_result)
+    } else {
+        rust_par2::repair_from_verify_no_reverify(file_set, dir, &verify_result)
+    };
+    let repair = RepairNote {
+        path: "disk",
+        fallback,
+        // The disk path reads every intact slice of the set.
+        slices_read: file_set
+            .files
+            .values()
+            .map(|f| f.size.div_ceil(file_set.slice_size.max(1)) as usize)
+            .sum::<usize>()
+            .saturating_sub(blocks_needed as usize),
+        seconds: started.elapsed().as_secs_f64(),
+    };
     VerifyRepairOutcome::Damaged {
+        verify,
+        repair,
         intact,
         damaged,
         missing,
@@ -103,6 +280,23 @@ fn verify_repair_set(file_set: &rust_par2::Par2FileSet, dir: &Path) -> VerifyRep
         blocks_available,
         repair_result,
     }
+}
+
+/// Count a set's verify source and the data bytes it did not re-read.
+fn record_verify(note: &VerifyNote) {
+    let meter = opentelemetry::global::meter_provider().meter("rustnzb");
+    let source = opentelemetry::KeyValue::new("source", note.source.as_str());
+    meter
+        .u64_counter("rustnzb.par2.verify_sets")
+        .with_description("PAR2 recovery sets verified, by where the verdicts came from")
+        .build()
+        .add(1, std::slice::from_ref(&source));
+    meter
+        .u64_counter("rustnzb.par2.verify_bytes_skipped")
+        .with_unit("By")
+        .with_description("Data-file bytes the in-flight slice map spared the verify pass")
+        .build()
+        .add(note.bytes_skipped, &[source]);
 }
 
 /// Final result of the complete post-processing pipeline.
@@ -116,6 +310,9 @@ pub struct PostProcResult {
     pub error: Option<String>,
     /// Typed terminal failure code when the pipeline failed.
     pub failure_code: Option<JobFailureCode>,
+    /// The password that opened the job's archives, when one was needed
+    /// other than [`PostProcConfig::password`].
+    pub password: Option<String>,
 }
 
 /// Configuration for the post-processing pipeline.
@@ -144,9 +341,21 @@ pub struct PostProcConfig {
     pub skip_extract: bool,
     /// Optional archive password (from NZB metadata or indexer API).
     pub password: Option<String>,
+    /// Passwords to try, in order, when an archive needs one that
+    /// [`password`](Self::password) does not supply.
+    pub password_candidates: Vec<String>,
     /// Maximum archive nesting depth processed automatically. Zero permits
     /// the outer archive only; the default handles five nested layers.
     pub max_nested_archive_depth: u8,
+    /// In-flight PAR2 slice verdicts from the download (WI-147). When set and
+    /// trusted, files it fully decides are not re-read to verify.
+    pub slice_map: Option<SliceMapSummary>,
+    /// `par2.trust_inflight_verify`: false forces the full disk verify pass
+    /// even when a slice map is present.
+    pub trust_inflight_verify: bool,
+    /// The download's in-flight repair fold (WI-148). Used for the set the
+    /// slice map was matched to; any shortfall falls back to disk repair.
+    pub repair_fold: Option<SharedFold>,
 }
 
 impl Default for PostProcConfig {
@@ -159,7 +368,11 @@ impl Default for PostProcConfig {
             content_articles_failed: 0,
             skip_extract: false,
             password: None,
+            password_candidates: Vec::new(),
             max_nested_archive_depth: 5,
+            slice_map: None,
+            trust_inflight_verify: true,
+            repair_fold: None,
         }
     }
 }
@@ -357,25 +570,42 @@ async fn run_stages(
             }
             let recovery_set_count = file_sets.len();
             let dir = job_dir.to_path_buf();
+            let maps: Vec<Option<SliceMapSummary>> = maps_for_sets(&file_sets, config)
+                .into_iter()
+                .map(|m| m.cloned())
+                .collect();
+            let fold = config.repair_fold.clone();
             // Verify (and repair when needed) every set in a single
             // spawn_blocking call. This keeps CPU-intensive work off the async
             // runtime and keeps each non-Send VerifyResult on one thread so the
             // repair can reuse it — no redundant second verification pass.
-            let outcomes = tokio::task::spawn_blocking(move || {
-                file_sets
-                    .iter()
-                    .map(|file_set| verify_repair_set(file_set, &dir))
-                    .collect::<Vec<_>>()
-            })
+            let outcomes = tracing::Instrument::instrument(
+                tokio::task::spawn_blocking(move || {
+                    file_sets
+                        .iter()
+                        .zip(&maps)
+                        .map(|(file_set, map)| {
+                            let fold = map.as_ref().and(fold.as_ref());
+                            verify_repair_set(file_set, &dir, map.as_ref(), fold)
+                        })
+                        .collect::<Vec<_>>()
+                }),
+                tracing::info_span!("par2_verify", recovery_sets = recovery_set_count),
+            )
             .await;
             let duration = started.elapsed().as_secs_f64();
+            record_stage("par2_verify", duration);
 
             match outcomes {
                 Ok(outcomes) => {
                     for (index, outcome) in outcomes.into_iter().enumerate() {
                         let set_number = index + 1;
                         match outcome {
-                            VerifyRepairOutcome::AllCorrect { intact_count } => {
+                            VerifyRepairOutcome::AllCorrect {
+                                intact_count,
+                                verify,
+                            } => {
+                                record_verify(&verify);
                                 increment_counter("par2.verify_success");
                                 info!(
                                     set_number,
@@ -387,12 +617,15 @@ async fn run_stages(
                                     name: "Verify".to_string(),
                                     status: StageStatus::Success,
                                     message: Some(format!(
-                                        "Recovery set {set_number}/{recovery_set_count}: all {intact_count} files correct"
+                                        "Recovery set {set_number}/{recovery_set_count}: all {intact_count} files correct{}",
+                                        verify.tag()
                                     )),
                                     duration_secs: duration,
                                 });
                             }
                             VerifyRepairOutcome::Damaged {
+                                verify,
+                                repair,
                                 intact,
                                 damaged,
                                 missing,
@@ -400,11 +633,13 @@ async fn run_stages(
                                 blocks_available,
                                 repair_result,
                             } => {
+                                record_verify(&verify);
                                 stages.push(StageResult {
                                     name: "Verify".to_string(),
                                     status: StageStatus::Success,
                                     message: Some(format!(
-                                        "Recovery set {set_number}/{recovery_set_count}: {intact} intact, {damaged} damaged, {missing} missing — {blocks_needed} blocks needed"
+                                        "Recovery set {set_number}/{recovery_set_count}: {intact} intact, {damaged} damaged, {missing} missing — {blocks_needed} blocks needed{}",
+                                        verify.tag()
                                     )),
                                     duration_secs: duration,
                                 });
@@ -434,8 +669,9 @@ async fn run_stages(
                                                 StageStatus::Failed
                                             },
                                             message: Some(format!(
-                                                "Recovery set {set_number}/{recovery_set_count}: {}",
-                                                result.message
+                                                "Recovery set {set_number}/{recovery_set_count}: {}{}",
+                                                result.message,
+                                                repair.tag()
                                             )),
                                             duration_secs: duration,
                                         });
@@ -458,7 +694,8 @@ async fn run_stages(
                                             name: "Repair".to_string(),
                                             status: StageStatus::Failed,
                                             message: Some(format!(
-                                                "Recovery set {set_number}/{recovery_set_count}: repair failed: {e}"
+                                                "Recovery set {set_number}/{recovery_set_count}: repair failed: {e}{}",
+                                                repair.tag()
                                             )),
                                             duration_secs: duration,
                                         });
@@ -483,6 +720,8 @@ async fn run_stages(
         }
     }
 
+    let mut passwords =
+        PasswordAttempts::new(config.password.as_deref(), &config.password_candidates);
     // ------------------------------------------------------------------
     // Stage 3: Extract
     // ------------------------------------------------------------------
@@ -518,12 +757,15 @@ async fn run_stages(
         } else {
             None
         };
-        let (result, processed_archives, extract_failure_code) = run_extract_stage(
-            source_dir,
-            job_dir_archives,
-            output_dir,
-            config.password.as_deref(),
-            config.max_nested_archive_depth,
+        let (result, processed_archives, extract_failure_code) = tracing::Instrument::instrument(
+            run_extract_stage(
+                source_dir,
+                job_dir_archives,
+                output_dir,
+                &mut passwords,
+                config.max_nested_archive_depth,
+            ),
+            tracing::info_span!("extract"),
         )
         .await;
         extracted_archives = processed_archives;
@@ -542,14 +784,18 @@ async fn run_stages(
     // ------------------------------------------------------------------
     if unpack && pipeline_ok && config.cleanup_after_extract {
         let cleanup_root = config.output_dir.as_deref().unwrap_or(job_dir);
-        let result = run_cleanup_stage_with_rules(
-            job_dir,
-            cleanup_root,
-            &extracted_archives,
-            cleanup_patterns,
-            unwanted_extensions,
-            config.delete_archives,
-        );
+        let started = Instant::now();
+        let result = tracing::info_span!("cleanup").in_scope(|| {
+            run_cleanup_stage_with_rules(
+                job_dir,
+                cleanup_root,
+                &extracted_archives,
+                cleanup_patterns,
+                unwanted_extensions,
+                config.delete_archives,
+            )
+        });
+        record_stage("cleanup", started.elapsed().as_secs_f64());
         stages.push(result);
     }
 
@@ -580,6 +826,7 @@ async fn run_stages(
         } else {
             failure_code.or(Some(JobFailureCode::DownloadFailed))
         },
+        password: passwords.listed_password.map(str::to_string),
     }
 }
 
@@ -719,6 +966,72 @@ async fn run_repair_stage(job_dir: &Path) -> StageResult {
     }
 }
 
+/// The passwords to try on a job's archives, in order: the job's own (or none),
+/// then the configured candidates. One that works is tried first on the
+/// archives after it, since a release normally uses a single password.
+struct PasswordAttempts<'a> {
+    order: Vec<Option<&'a str>>,
+    /// The candidate that opened an archive, if one had to.
+    listed_password: Option<&'a str>,
+}
+
+impl<'a> PasswordAttempts<'a> {
+    fn new(password: Option<&'a str>, candidates: &'a [String]) -> Self {
+        let mut order = vec![password.filter(|password| !password.is_empty())];
+        for candidate in candidates {
+            let candidate = Some(candidate.as_str()).filter(|candidate| !candidate.is_empty());
+            if candidate.is_some() && !order.contains(&candidate) {
+                order.push(candidate);
+            }
+        }
+        Self {
+            order,
+            listed_password: None,
+        }
+    }
+
+    /// Whether to try the next password after attempt `index` gave `result`.
+    /// Only a password failure is worth another try. A listed password that
+    /// worked moves to the front.
+    fn try_next(&mut self, index: usize, result: &anyhow::Result<UnpackResult>) -> bool {
+        match result {
+            Err(error) if error.downcast_ref::<ArchivePasswordRequired>().is_some() => {
+                index + 1 < self.order.len()
+            }
+            Ok(result) if result.success && index > 0 => {
+                info!("A password from the password list opened the archive");
+                let working = self.order.remove(index);
+                self.order.insert(0, working);
+                self.listed_password = working;
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Extract a RAR, 7z or ZIP archive, trying `passwords` in order.
+async fn extract_with_passwords(
+    archive_type: ArchiveType,
+    path: &Path,
+    output_dir: &Path,
+    passwords: &mut PasswordAttempts<'_>,
+) -> anyhow::Result<UnpackResult> {
+    let mut index = 0;
+    loop {
+        let password = passwords.order[index];
+        let result = match archive_type {
+            ArchiveType::Rar => extract_rar(path, output_dir, password).await,
+            ArchiveType::Zip => extract_zip_with_password(path, output_dir, password).await,
+            _ => extract_7z(path, output_dir, password).await,
+        };
+        if !passwords.try_next(index, &result) {
+            return result;
+        }
+        index += 1;
+    }
+}
+
 /// `extra_archives` are extracted alongside the first-level archives found in
 /// `source_dir` (used for non-RAR archives left in the job directory after
 /// direct unpack).
@@ -726,7 +1039,7 @@ async fn run_extract_stage(
     source_dir: &Path,
     extra_archives: Vec<(ArchiveType, PathBuf)>,
     output_dir: &Path,
-    password: Option<&str>,
+    passwords: &mut PasswordAttempts<'_>,
     max_nested_archive_depth: u8,
 ) -> (StageResult, Vec<PathBuf>, Option<JobFailureCode>) {
     let start = Instant::now();
@@ -765,10 +1078,10 @@ async fn run_extract_stage(
         for (archive_type, path) in &archives {
             info!(depth, kind = %archive_type, file = %path.display(), "Extracting archive");
             let result = match archive_type {
-                ArchiveType::Rar => extract_rar(path, output_dir, password).await,
-                ArchiveType::SevenZip => extract_7z(path, output_dir, password).await,
+                ArchiveType::Rar | ArchiveType::SevenZip | ArchiveType::Zip => {
+                    extract_with_passwords(*archive_type, path, output_dir, passwords).await
+                }
                 ArchiveType::Tar => extract_tar(path, output_dir).await,
-                ArchiveType::Zip => extract_zip(path, output_dir).await,
             };
 
             match result {
@@ -821,6 +1134,7 @@ async fn run_extract_stage(
 
     if !extracted_any {
         info!("No archives found — skipping extraction");
+        record_stage("extract", start.elapsed().as_secs_f64());
         return (
             StageResult {
                 name: "Extract".to_string(),
@@ -833,6 +1147,7 @@ async fn run_extract_stage(
         );
     }
 
+    record_stage("extract", start.elapsed().as_secs_f64());
     (
         StageResult {
             name: "Extract".to_string(),
@@ -1003,6 +1318,7 @@ fn run_cleanup_stage_with_rules(
         StageStatus::Failed
     };
 
+    record_stage("extract_cleanup", start.elapsed().as_secs_f64());
     StageResult {
         name: "Cleanup".to_string(),
         status,
@@ -1040,6 +1356,7 @@ mod tests {
             stages: vec![],
             error: None,
             failure_code: None,
+            password: None,
         };
         assert!(result.success);
         assert!(result.stages.is_empty());
@@ -1126,6 +1443,73 @@ mod tests {
         writer.finish().unwrap();
     }
 
+    /// Extract with a fake archive that opens only for `correct`, recording
+    /// every password tried.
+    fn attempt(
+        passwords: &mut PasswordAttempts<'_>,
+        correct: Option<&str>,
+    ) -> (anyhow::Result<UnpackResult>, Vec<Option<String>>) {
+        let mut tried = Vec::new();
+        loop {
+            let index = tried.len();
+            let password = passwords.order[index];
+            tried.push(password.map(str::to_string));
+            let result = if password == correct {
+                Ok(UnpackResult {
+                    success: true,
+                    files_extracted: Vec::new(),
+                    output: String::new(),
+                    error_output: String::new(),
+                })
+            } else {
+                Err(ArchivePasswordRequired.into())
+            };
+            if !passwords.try_next(index, &result) {
+                return (result, tried);
+            }
+        }
+    }
+
+    #[test]
+    fn password_candidates_follow_the_job_password_and_the_working_one_is_reused() {
+        let candidates = ["job", "", "two", "three"].map(str::to_string);
+        let mut passwords = PasswordAttempts::new(Some("job"), &candidates);
+
+        let (result, tried) = attempt(&mut passwords, Some("two"));
+        assert!(result.unwrap().success);
+        assert_eq!(tried, [Some("job".to_string()), Some("two".to_string())]);
+
+        let (result, tried) = attempt(&mut passwords, Some("two"));
+        assert!(result.unwrap().success);
+        assert_eq!(tried, [Some("two".to_string())]);
+    }
+
+    #[test]
+    fn password_candidates_are_not_tried_on_an_unencrypted_archive() {
+        let candidates = ["one".to_string()];
+        let mut passwords = PasswordAttempts::new(None, &candidates);
+        let (result, tried) = attempt(&mut passwords, None);
+        assert!(result.unwrap().success);
+        assert_eq!(tried, [None]);
+    }
+
+    #[test]
+    fn exhausted_password_candidates_stay_a_typed_password_failure() {
+        let candidates = ["one".to_string(), "two".to_string()];
+        let mut passwords = PasswordAttempts::new(None, &candidates);
+        let (result, tried) = attempt(&mut passwords, Some("other"));
+        let error = result.unwrap_err();
+        assert!(error.downcast_ref::<ArchivePasswordRequired>().is_some());
+        assert_eq!(tried.len(), 3);
+    }
+
+    #[test]
+    fn other_extraction_failures_do_not_try_more_passwords() {
+        let candidates = ["one".to_string()];
+        let mut passwords = PasswordAttempts::new(None, &candidates);
+        assert!(!passwords.try_next(0, &Err(anyhow::anyhow!("disk full"))));
+    }
+
     #[tokio::test]
     async fn nested_zip_archives_are_extracted_recursively() {
         let source = tempfile::tempdir().unwrap();
@@ -1136,8 +1520,14 @@ mod tests {
         write_zip(&outer, &[("inner.zip", &fs::read(&inner).unwrap())]);
         fs::remove_file(inner).unwrap();
 
-        let (result, _, failure_code) =
-            run_extract_stage(source.path(), Vec::new(), output.path(), None, 1).await;
+        let (result, _, failure_code) = run_extract_stage(
+            source.path(),
+            Vec::new(),
+            output.path(),
+            &mut PasswordAttempts::new(None, &[]),
+            1,
+        )
+        .await;
 
         assert_eq!(result.status, StageStatus::Success, "{result:?}");
         assert_eq!(failure_code, None);
@@ -1157,8 +1547,14 @@ mod tests {
         write_zip(&outer, &[("inner.zip", &fs::read(&inner).unwrap())]);
         fs::remove_file(inner).unwrap();
 
-        let (result, _, failure_code) =
-            run_extract_stage(source.path(), Vec::new(), output.path(), None, 0).await;
+        let (result, _, failure_code) = run_extract_stage(
+            source.path(),
+            Vec::new(),
+            output.path(),
+            &mut PasswordAttempts::new(None, &[]),
+            0,
+        )
+        .await;
 
         assert_eq!(result.status, StageStatus::Failed, "{result:?}");
         assert_eq!(failure_code, Some(JobFailureCode::ArchiveInvalid));
